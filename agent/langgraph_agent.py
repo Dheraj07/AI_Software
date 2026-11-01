@@ -1006,7 +1006,16 @@ Rules:
         baseline_cached_diff = state.get(
             "baseline_git_cached_diff", ""
         )
+        read_file_tool = tool_map.get("read_file")
 
+        current_utils = ""
+
+        if read_file_tool:
+            result = await read_file_tool.ainvoke({
+                "file_path": "calculator/utils.py"
+            })
+
+            current_utils = unwrap_git_result(result)
         review_prompt = HumanMessage(
             content=f"""
 You are a senior software engineer reviewing an agent's changes.
@@ -1030,7 +1039,8 @@ CURRENT UNSTAGED DIFF:
 
 CURRENT STAGED DIFF:
 {cached_diff}
-
+calculator/utils.py:
+{current_utils}
 REVIEW RULES:
 1. Look for correctness bugs, regressions, unsafe behavior,
    missing error handling, and violations of the user's task.
