@@ -40,6 +40,9 @@ class AgentState(TypedDict):
     commit_result: str
     final_git_status: str
     baseline_git_cached_diff: str
+    review_passed: bool
+    review_feedback: str
+    review_attempts: int
 
 # ============================================================
 # MCP + TOOLS
@@ -182,7 +185,8 @@ tool_map = {
 
 llm = ChatOllama(
     model="qwen3:8b",
-    temperature=0,
+    num_ctx=16384,
+    temperature=0.2,
     base_url="http://localhost:11434",
 )
 
@@ -502,11 +506,13 @@ async def test_node(state: AgentState):
     print(result, flush=True)
 
     test_passed = (
-        "TEST STATUS: PASSED" in str(result)
-        or "5 passed" in str(result)
+        "TEST STATUS: PASSED" in str(result).upper()
     )
 
-    retry_count = state["retry_count"]
+    retry_count = state.get("retry_count", 0)
+
+    if not test_passed:
+        retry_count += 1
 
     
     if test_passed:
@@ -930,73 +936,195 @@ Rules:
     async def review_node(state: AgentState):
 
         print("\n" + "=" * 60, flush=True)
-        print("🔍 REVIEW NODE", flush=True)
+        print("🔍 CODE REVIEW NODE", flush=True)
         print("=" * 60, flush=True)
 
-        print(
-            "📋 Checking Git diff and repository status...",
-            flush=True
+        git_status_tool = tool_map.get("git_status")
+        git_diff_tool = tool_map.get("git_diff")
+        git_diff_cached_tool = tool_map.get("git_diff_cached")
+
+        if not git_status_tool or not git_diff_tool:
+            feedback = (
+                "VERDICT: NEEDS_CHANGES\n"
+                "FINDINGS:\n"
+                "- Git status or unstaged diff tool is unavailable.\n"
+                "- Code review could not be completed."
+            )
+
+            return {
+                "review_passed": False,
+                "review_feedback": feedback,
+                "review_attempts": state.get("review_attempts", 0) + 1,
+                "messages": [
+                    HumanMessage(
+                        content="CODE REVIEW FEEDBACK:\n" + feedback
+                    )
+                ],
+            }
+
+        try:
+            status = unwrap_git_result(
+                await git_status_tool.ainvoke({})
+            )
+
+            current_diff = unwrap_git_result(
+                await git_diff_tool.ainvoke({})
+            )
+
+            if git_diff_cached_tool is not None:
+                cached_diff = unwrap_git_result(
+                    await git_diff_cached_tool.ainvoke({})
+                )
+            else:
+                cached_diff = (
+                    "Unavailable: git_diff_cached tool not found."
+                )
+
+        except Exception as exc:
+            feedback = (
+                "VERDICT: NEEDS_CHANGES\n"
+                f"FINDINGS:\n- Git review failed: {exc}"
+            )
+
+            return {
+                "review_passed": False,
+                "review_feedback": feedback,
+                "review_attempts": state.get("review_attempts", 0) + 1,
+                "messages": [
+                    HumanMessage(
+                        content="CODE REVIEW FEEDBACK:\n" + feedback
+                    )
+                ],
+            }
+
+        baseline_status = state.get(
+            "baseline_git_status", ""
+        )
+        baseline_diff = state.get(
+            "baseline_git_diff", ""
+        )
+        baseline_cached_diff = state.get(
+            "baseline_git_cached_diff", ""
         )
 
-        git_diff_tool = tool_map.get("git_diff")
-        git_status_tool = tool_map.get("git_status")
+        review_prompt = HumanMessage(
+            content=f"""
+You are a senior software engineer reviewing an agent's changes.
 
-        results = []
+Review the available Git evidence carefully.
 
-        if git_diff_tool is None:
-            print(
-                "❌ git_diff tool not found",
-                flush=True
-            )
-        else:
-            print(
-                "🔎 Calling git_diff...",
-                flush=True
-            )
+BASELINE GIT STATUS:
+{baseline_status}
 
-            diff = await git_diff_tool.ainvoke({})
+BASELINE UNSTAGED DIFF:
+{baseline_diff}
 
-            print(
-                "\n📄 Git diff:",
-                flush=True
-            )
-            print(diff, flush=True)
+BASELINE STAGED DIFF:
+{baseline_cached_diff}
 
-            results.append(
-                ToolMessage(
-                    content=str(diff),
-                    tool_call_id="git_diff_review"
-                )
-            )
+CURRENT GIT STATUS:
+{status}
 
-        if git_status_tool is None:
-            print(
-                "❌ git_status tool not found",
-                flush=True
-            )
-        else:
-            print(
-                "🔎 Calling git_status...",
-                flush=True
-            )
+CURRENT UNSTAGED DIFF:
+{current_diff}
 
-            status = await git_status_tool.ainvoke({})
+CURRENT STAGED DIFF:
+{cached_diff}
 
-            print(
-                "\n📊 Git status:",
-                flush=True
-            )
-            print(status, flush=True)
+REVIEW RULES:
+1. Look for correctness bugs, regressions, unsafe behavior,
+   missing error handling, and violations of the user's task.
+2. Distinguish pre-existing changes from changes that appear
+   to have occurred during this agent run.
+3. Do not assume every modified file belongs to this task.
+4. Do not request unrelated refactoring or stylistic changes.
+5. Do not claim tests failed if the available evidence says they passed.
+6. Do not modify files. You are reviewing only.
+7. If the evidence is insufficient to identify a concrete defect,
+   explain the limitation instead of inventing a problem.
+8. A successful test run does not automatically prove the code is correct.
+9. BASELINE EVIDENCE IS HISTORICAL. It describes the state before
+   the agent's changes and must not be treated as the current code.
 
-            results.append(
-                ToolMessage(
-                    content=str(status),
-                    tool_call_id="git_status_review"
-                )
-            )
+10. Determine whether a defect remains by examining the CURRENT
+    evidence. A defect present in the baseline but absent from the
+    current implementation may have been resolved.
+
+11. When reviewing a previous finding, verify it against the latest
+    file contents and current Git evidence. Do not repeat an earlier
+    finding without checking whether it still applies.
+
+12. If a file no longer appears in the current diff, do not assume
+    it is defective or correct. If necessary, inspect its current
+    contents before deciding.
+
+13. Distinguish RESOLVED findings from UNRESOLVED findings.
+    Only unresolved, actionable defects should produce NEEDS_CHANGES.
+
+Return exactly this structure:
+
+VERDICT: PASS
+or
+VERDICT: NEEDS_CHANGES
+
+FINDINGS:
+- List concrete findings with file names and reasons.
+- If there are no actionable findings, write: None.
+
+SUMMARY:
+- Give a short review summary.
+
+Use NEEDS_CHANGES only for concrete, actionable correctness,
+regression, or task-compliance problems.
+"""
+        )
+
+        print("🧠 Asking Qwen to review the Git evidence...", flush=True)
+
+        response = await llm.ainvoke([
+            review_prompt
+        ])
+
+        import re
+
+        feedback = str(response.content).strip()
+
+        match = re.search(
+        r"(?im)^\s*(?:\*\*)?\s*VERDICT:\s*"
+        r"(PASS|NEEDS_CHANGES)\s*(?:\*\*)?\s*$",
+        feedback,
+    )
+
+        passed = (
+            match is not None
+            and match.group(1).upper() == "PASS"
+        )
+
+        attempts = state.get("review_attempts", 0)
+
+        if not passed:
+            attempts += 1
+
+        print(f"Review passed: {passed}", flush=True)
+        print(f"Review attempts: {attempts}", flush=True)
 
         return {
-            "messages": results
+            "review_passed": passed,
+            "review_feedback": feedback,
+            "review_attempts": attempts,
+            "messages": [
+                HumanMessage(
+                    content=(
+                        "CODE REVIEW RESULT:\n"
+                        + feedback
+                        + (
+                            "\n\nThe review passed. Continue the plan."
+                            if passed
+                            else "\n\nAddress the concrete review findings."
+                        )
+                    )
+                )
+            ],
         }
     
     
@@ -1147,11 +1275,18 @@ Rules:
 )
 
         # scope_warnings = state.get("scope_warnings", [])
+        review_passed = state.get("review_passed", False)
+        review_feedback = state.get(
+            "review_feedback",
+            "Code review was not completed."
+        )
 
         # Determine the final status using tests AND scope validation.
         if not ran_tests or not test_passed:
             task_status = "Needs attention"
         elif (
+            not review_passed
+            or
             "INCOMPLETE" in scope_report.upper()
             or "NOT RUN" in scope_report.upper()
             or "UNAVAILABLE" in scope_report.upper()
@@ -1173,6 +1308,9 @@ Rules:
 
     4. **Change-Scope Validation:**
     {scope_report}
+
+    4. **Code Review:**
+    {review_feedback}
 
     5. **Scope Warnings:**
     {warnings_text}
@@ -1306,8 +1444,8 @@ Rules:
         )
 
         if (
-            not baseline_status
-            or "BASELINE_CAPTURE_ERROR:" in baseline_status
+            
+            "BASELINE_CAPTURE_ERROR:" in baseline_status
             or baseline_status == "BASELINE_STATUS_UNAVAILABLE"
         ):
             warnings.append(
@@ -1850,10 +1988,33 @@ Rules:
 #         "final": "final",
 #     }
 # )
-    graph.add_edge(
-    "review",
-    "advance_step"
-)
+    def review_router(state: AgentState):
+
+        if state.get("review_passed", False):
+            print("✅ Code review passed.")
+            return "advance_step"
+
+        attempts = state.get("review_attempts", 0)
+        max_retries = state.get("max_retries", 3)
+
+        if attempts < max_retries:
+            print(
+                f"⚠️ Review found issues. "
+                f"Repair attempt {attempts}/{max_retries}."
+            )
+            return "repair"
+
+        print("🛑 Review retry limit reached.")
+        return "advance_step"
+
+    graph.add_conditional_edges(
+        "review",
+        review_router,
+        {
+            "advance_step": "advance_step",
+            "repair": "agent",
+        }
+    )
     graph.add_edge("final", END)
     return graph.compile(checkpointer=MemorySaver())
 
@@ -2075,6 +2236,10 @@ IMPORTANT RULES
         "commit_message": "",
         "commit_result": "Commit not requested",
         "final_git_status": "",
+        "review_passed": False,
+        "review_feedback": "",
+        "review_attempts": 0,
+
     }
 
     print("\nStarting LangGraph agent...")
