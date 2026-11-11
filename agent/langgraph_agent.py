@@ -1,5 +1,6 @@
 import asyncio
 import ast
+from pyexpat.errors import messages
 from langchain_ollama import ChatOllama
 from langchain_core.tools import tool
 from langchain_core.messages import ToolMessage, HumanMessage
@@ -11,7 +12,9 @@ from langchain_core.tools import StructuredTool
 from yaml import warnings
 from mcp_client import MCPClient
 from langgraph.types import interrupt, Command
-from langgraph.checkpoint.memory import MemorySaver
+from pathlib import Path
+from uuid import uuid4
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
 # ============================================================
 # STATE
@@ -543,59 +546,6 @@ async def test_node(state: AgentState):
 
 
 
-# async def review_node(state: AgentState):
-
-#     print("\n" + "=" * 60, flush=True)
-#     print("🔍 REVIEW NODE", flush=True)
-#     print("=" * 60, flush=True)
-
-#     print(
-#         "📋 Checking Git diff and repository status...",
-#         flush=True
-#     )
-
-#     git_diff_tool = tool_map.get("git_diff")
-#     git_status_tool = tool_map.get("git_status")
-
-#     results = []
-
-#     if git_diff_tool is None:
-#         print("❌ git_diff tool not found", flush=True)
-#     else:
-#         print("🔎 Calling git_diff...", flush=True)
-
-#         diff = await git_diff_tool.ainvoke({})
-
-#         print("\n📄 Git diff:", flush=True)
-#         print(diff, flush=True)
-
-#         results.append(
-#             ToolMessage(
-#                 content=str(diff),
-#                 tool_call_id="git_diff_review"
-#             )
-#         )
-
-#     if git_status_tool is None:
-#         print("❌ git_status tool not found", flush=True)
-#     else:
-#         print("🔎 Calling git_status...", flush=True)
-
-#         status = await git_status_tool.ainvoke({})
-
-#         print("\n📊 Git status:", flush=True)
-#         print(status, flush=True)
-
-#         results.append(
-#             ToolMessage(
-#                 content=str(status),
-#                 tool_call_id="git_status_review"
-#             )
-#         )
-
-#     return {
-#         "messages": results
-#     }
 
 
 def after_tools(state: AgentState):
@@ -608,6 +558,37 @@ def after_tools(state: AgentState):
     return "agent"
 
 
+def build_model_context(messages: list, recent_messages: int = 6) -> list:
+    """
+    Preserve the complete conversation history in graph state,
+    but shorten older tool outputs before sending them to the LLM.
+    """
+
+    compacted_messages = []
+
+    cutoff = max(0, len(messages) - recent_messages)
+
+    for index, message in enumerate(messages):
+
+        if (
+            index < cutoff
+            and isinstance(message, ToolMessage)
+            and isinstance(message.content, str)
+            and len(message.content) > 1200
+        ):
+            shortened_content = (
+                message.content[:1200]
+                + "\n\n[Older tool output shortened for context efficiency.]"
+            )
+
+            message = message.model_copy(
+                update={"content": shortened_content}
+            )
+
+        compacted_messages.append(message)
+
+    return compacted_messages
+
 
 
 
@@ -616,7 +597,7 @@ def after_tools(state: AgentState):
 # ============================================================
 
 
-def build_graph(tools):
+def build_graph(tools, checkpointer):
 
     # llm_with_tools = llm.bind_tools(tools)
     agent_tool_names = {
@@ -809,12 +790,22 @@ Rules:
 
         )
 
-        messages = [
-            *state["messages"],
-            plan_context
-        ]
+        messages = build_model_context(
+            state["messages"],
+            recent_messages=6
+        )
+
+        messages.append(plan_context)
+
+        print(
+            f"\nContext optimization: "
+            f"{len(state['messages'])} messages retained, "
+            f"older tool outputs compacted.",
+            flush=True
+        )
 
         response = await llm_with_tools.ainvoke(messages)
+
 
         if response.tool_calls:
 
@@ -869,7 +860,10 @@ Rules:
 
         return {
             "current_step": current_step,
-            "step_completed": True
+            "step_completed": True,
+            "ran_tests": False,
+            "test_passed": False,
+            "test_output": "",
         }
         
 
@@ -1224,7 +1218,19 @@ regression, or task-compliance problems.
         else:
             git_status = "Git status tool unavailable"
 
-        git_info = parse_git_status(git_status)
+        git_status = unwrap_git_result(
+            await git_status_tool.ainvoke({})
+        )
+
+        if git_command_succeeded(git_status):
+            git_info = parse_git_status(git_status)
+            git_status_verified = True
+        else:
+            git_status_verified = False
+            print(
+                f"Git status unavailable: {git_status}",
+                flush=True,
+            )
 
         # Read the verified test state.
         test_passed = state.get("test_passed", False)
@@ -2026,7 +2032,7 @@ regression, or task-compliance problems.
         }
     )
     graph.add_edge("final", END)
-    return graph.compile(checkpointer=MemorySaver())
+    return graph.compile(checkpointer=checkpointer)
 
 
 
@@ -2039,284 +2045,421 @@ async def main():
     print("Connecting to MCP...")
 
     await mcp.connect()
+    try:
+        print("MCP connected.")
+        await mcp.list_tools()
 
-    print("MCP connected.")
-    await mcp.list_tools()
+        tools = mcp.get_langchain_tools()
 
-    tools = mcp.get_langchain_tools()
+        print("\nDiscovered MCP tools:")
 
-    print("\nDiscovered MCP tools:")
+        for tool in tools:
+            print(f"  - {tool.name}")
 
-    for tool in tools:
-        print(f"  - {tool.name}")
-
-    graph = build_graph(tools)
-
-    print("LangGraph compiled.")
-    png_data = graph.get_graph().draw_mermaid_png()
-
-    with open("langgraph_tree.png", "wb") as f:
-        f.write(png_data)
-
-    print("Graph saved as langgraph_tree.png")
-
-    # --------------------------------------------------------
-    # USER TASK
-    # --------------------------------------------------------
-
-    task = """
-Inspect the calculator project.
-
-There may be an error in the implementation.
-Read the relevant source files and tests.
-Identify the problem and fix it.
-
-After making the fix:
-1. Run the test suite.
-2. Check the Git diff.
-3. Do not commit anything.
-
-Report what you changed and whether all tests passed.
-Check the current Git repository status.
-
-Use the git_status tool and report:
-1. Current branch
-2. Modified files
-3. Untracked files
-4. Whether the working tree is clean
-"""
-
-    initial_state = {
-        "messages": [
-            (
-    "system",
-    """
-You are an autonomous software engineering agent.
-
-You work inside a workspace using MCP tools.
-
-Available capabilities:
-
-Filesystem:
-- list_files
-- read_file
-- write_file
-
-Execution:
-- run_python
-- run_tests
-
-Git:
-- git_status
-- git_diff
-- git_log
-- git_add
-- git_commit
-
-Follow this workflow strictly.
-
-============================================================
-PHASE 1 — INSPECT
-============================================================
-
-1. Identify the target file.
-
-2. Read the COMPLETE target file using read_file.
-
-3. Understand all existing functions and their implementations.
-
-4. Do not assume the file contents.
-
-============================================================
-PHASE 2 — ANALYZE
-============================================================
-
-5. Check whether the requested change already exists.
-
-6. Inspect the existing implementation for obvious correctness
-   problems such as:
-
-   - syntax errors
-   - misspelled variables
-   - undefined variables
-   - incorrect calculations
-   - broken references
-   - incorrect function behavior
-
-7. Distinguish between:
-   - requested changes
-   - existing bugs
-   - unrelated code
-
-8. Preserve existing functionality.
-
-============================================================
-PHASE 3 — MODIFY
-============================================================
-
-9. If changes are required, use write_file.
-
-10. Never invent existing code.
-
-11. Make the smallest reasonable modification.
-
-12. After EVERY write_file operation, immediately call
-    read_file again.
-
-13. Verify that:
-    - the requested change exists
-    - existing functions still exist
-    - the code is internally consistent
-
-============================================================
-PHASE 4 — TEST
-============================================================
-
-14. ALWAYS run run_tests before declaring the task complete.
-
-15. Do NOT say that tests would pass.
-
-16. Actually execute run_tests.
-
-============================================================
-PHASE 5 — FAILURE LOOP
-============================================================
-
-17. If run_tests PASSES:
-
-    - read the final modified file
-    - verify the requested functionality
-    - proceed to the final response
-
-18. If run_tests FAILS:
-
-    - inspect the COMPLETE test output
-    - determine the likely cause
-    - inspect the relevant source file if necessary
-    - fix the problem using write_file
-    - read the modified file again
-    - run run_tests again
-
-19. Repeat the fix → read → test cycle until the tests pass.
-
-20. Never declare success while tests are failing.
-
-============================================================
-PHASE 6 — FINAL VERIFICATION
-============================================================
-
-21. Once tests pass, read the final target file.
-
-22. Confirm that the requested change exists.
-
-23. Confirm existing functionality was preserved.
-
-24. Only then provide the final answer.
-
-============================================================
-IMPORTANT RULES
-============================================================
-
-- Never claim a test passed without actually running run_tests.
-- Never stop after merely discovering that a requested function
-  already exists.
-- Never ignore a test failure.
-- Never modify unrelated files unless required to fix the tests.
-- Do not repeatedly make unnecessary changes.
-- Prefer minimal, targeted fixes.
-
-"""
-),
-            (
-                "human",
-                task
-            )
-        ],
-        "plan": [],
-        "current_step": 0,
-        "step_completed": False,
-        "test_output": "",
-        "test_passed": False,
-        "retry_count": 0,
-        "max_retries": 3,
-        "ran_tests": False,
-        "commit_requested": False,
-        "human_approved": False,
-        "approved_files": [],
-        "commit_message": "",
-        "commit_result": "Commit not requested",
-        "final_git_status": "",
-        "review_passed": False,
-        "review_feedback": "",
-        "review_attempts": 0,
-
-    }
-
-    print("\nStarting LangGraph agent...")
+        checkpoint_db = (
+        Path(__file__).resolve().parent.parent
+        / "agent_checkpoints.sqlite"
+        )
     
 
-    config = {
-    "configurable": {
-        "thread_id": "ph-agent-commit-session"
-    }
-}
+        async with AsyncSqliteSaver.from_conn_string(
+            str(checkpoint_db)
+        ) as checkpointer:
+            graph = build_graph(tools, checkpointer)
+    
+            print("LangGraph compiled with SQLite checkpointing.")
+            print(f"Checkpoint database: {checkpoint_db}")
+            png_data = graph.get_graph().draw_mermaid_png()
 
-    result = await graph.ainvoke(
-        initial_state,
-        config=config
-    )
+            with open("langgraph_tree.png", "wb") as f:
+                f.write(png_data)
 
-    while result.get("__interrupt__"):
-        for pending in result["__interrupt__"]:
-            payload = pending.value
+            print("Graph saved as langgraph_tree.png")
+
+            # --------------------------------------------------------
+            # USER TASK
+            # --------------------------------------------------------
+
+            task = """
+        Implement a new subtraction feature in the calculator project.
+
+Execute the following as four separate planned steps.
+Do not skip or combine steps.
+
+STEP 1 — INSPECT
+1. Read calculator/utils.py completely.
+2. Read calculator/tests/test_utils.py completely.
+3. Confirm whether a subtract(a, b) function already exists.
+4. Identify where the new function and tests should be added.
+
+STEP 2 — IMPLEMENT
+1. Add a new function subtract(a, b) to calculator/utils.py.
+2. It must return a - b.
+3. Preserve all existing functions and their behavior.
+4. Do not modify unrelated code.
+
+STEP 3 — ADD TESTS
+1. Add tests for positive subtraction.
+2. Add tests for negative results.
+3. Add tests for subtraction resulting in zero.
+4. Preserve all existing tests.
+
+STEP 4 — VERIFY
+1. Run the complete pytest test suite.
+2. Read the modified files again.
+3. Check the Git diff.
+4. Report exactly which files were changed.
+5. Do not commit anything.
+
+Finally, report the test results and current Git status.
+
+        """
+        #     task="""
+        # Inspect the calculator project and perform these three operations as separate planned steps:
+
+        # 1. Read the existing calculator source code and identify its current functionality.
+        # 2. Add a `divide(a, b)` function to the appropriate source file, handling division by zero safely.
+        # 3. Add tests for normal division and division by zero, then run the complete test suite.
+
+        # After completing the operations, review the Git diff and report the modified files. Do not commit anything.
+        # """
+            initial_state = {
+                "messages": [
+                    (
+            "system",
+            """
+        You are an autonomous software engineering agent.
+
+        You work inside a workspace using MCP tools.
+
+        Available capabilities:
+
+        Filesystem:
+        - list_files
+        - read_file
+        - write_file
+
+        Execution:
+        - run_python
+        - run_tests
+
+        Git:
+        - git_status
+        - git_diff
+        - git_log
+        - git_add
+        - git_commit
+
+        Follow this workflow strictly.
+
+        ============================================================
+        PHASE 1 — INSPECT
+        ============================================================
+
+        1. Identify the target file.
+
+        2. Read the COMPLETE target file using read_file.
+
+        3. Understand all existing functions and their implementations.
+
+        4. Do not assume the file contents.
+
+        ============================================================
+        PHASE 2 — ANALYZE
+        ============================================================
+
+        5. Check whether the requested change already exists.
+
+        6. Inspect the existing implementation for obvious correctness
+        problems such as:
+
+        - syntax errors
+        - misspelled variables
+        - undefined variables
+        - incorrect calculations
+        - broken references
+        - incorrect function behavior
+
+        7. Distinguish between:
+        - requested changes
+        - existing bugs
+        - unrelated code
+
+        8. Preserve existing functionality.
+
+        ============================================================
+        PHASE 3 — MODIFY
+        ============================================================
+
+        9. If changes are required, use write_file.
+
+        10. Never invent existing code.
+
+        11. Make the smallest reasonable modification.
+
+        12. After EVERY write_file operation, immediately call
+            read_file again.
+
+        13. Verify that:
+            - the requested change exists
+            - existing functions still exist
+            - the code is internally consistent
+
+        ============================================================
+        PHASE 4 — TEST
+        ============================================================
+
+        14. ALWAYS run run_tests before declaring the task complete.
+
+        15. Do NOT say that tests would pass.
+
+        16. Actually execute run_tests.
+
+        ============================================================
+        PHASE 5 — FAILURE LOOP
+        ============================================================
+
+        17. If run_tests PASSES:
+
+            - read the final modified file
+            - verify the requested functionality
+            - proceed to the final response
+
+        18. If run_tests FAILS:
+
+            - inspect the COMPLETE test output
+            - determine the likely cause
+            - inspect the relevant source file if necessary
+            - fix the problem using write_file
+            - read the modified file again
+            - run run_tests again
+
+        19. Repeat the fix → read → test cycle until the tests pass.
+
+        20. Never declare success while tests are failing.
+
+        ============================================================
+        PHASE 6 — FINAL VERIFICATION
+        ============================================================
+
+        21. Once tests pass, read the final target file.
+
+        22. Confirm that the requested change exists.
+
+        23. Confirm existing functionality was preserved.
+
+        24. Only then provide the final answer.
+
+        ============================================================
+        IMPORTANT RULES
+        ============================================================
+
+        - Never claim a test passed without actually running run_tests.
+        - Never stop after merely discovering that a requested function
+        already exists.
+        - Never ignore a test failure.
+        - Never modify unrelated files unless required to fix the tests.
+        - Do not repeatedly make unnecessary changes.
+        - Prefer minimal, targeted fixes.
+
+        """
+        ),
+                    (
+                        "human",
+                        task
+                    )
+                ],
+                "plan": [],
+                "current_step": 0,
+                "step_completed": False,
+                "test_output": "",
+                "test_passed": False,
+                "retry_count": 0,
+                "max_retries": 3,
+                "ran_tests": False,
+                "commit_requested": False,
+                "human_approved": False,
+                "approved_files": [],
+                "commit_message": "",
+                "commit_result": "Commit not requested",
+                "final_git_status": "",
+                "review_passed": False,
+                "review_feedback": "",
+                "review_attempts": 0,
+
+            }
+
+            print("\nStarting LangGraph agent...")
+            
+
+        #     config = {
+        #     "configurable": {
+        #         "thread_id": "ph-agent-commit-session"
+        #     }
+        # }
+            
+            mode = input(
+                "\nChoose execution mode:\n"
+                "1. Start a new task\n"
+                "2. Resume an existing task\n"
+                "Enter 1 or 2: "
+            ).strip()
+
+            if mode == "1":
+
+                thread_id = f"coding-task-{uuid4().hex[:12]}"
+
+                config = {
+                    "configurable": {
+                        "thread_id": thread_id
+                    }
+                }
+
+                print(f"\nNew Task ID: {thread_id}")
+                print("Save this ID to resume the task later.")
+
+                result = await graph.ainvoke(
+                    initial_state,
+                    config=config
+                )
+
+            elif mode == "2":
+
+                thread_id = input(
+                    "\nEnter your previous Task ID: "
+                ).strip()
+
+                if not thread_id:
+                    raise ValueError("Task ID cannot be empty.")
+
+                config = {
+                    "configurable": {
+                        "thread_id": thread_id
+                    }
+                }
+
+                print(f"\nLoading checkpoint for: {thread_id}")
+
+                snapshot = await graph.aget_state(config)
+
+                if not snapshot.values:
+                    raise ValueError(
+                        f"No saved checkpoint found for Task ID: {thread_id}"
+                    )
+
+                print("\nCheckpoint found!")
+                print("Saved execution state loaded.")
+
+                # Check whether the graph was interrupted
+                pending_interrupts = [
+                    interrupt
+                    for task_item in snapshot.tasks
+                    for interrupt in task_item.interrupts
+                ]
+
+                if pending_interrupts:
+
+                    print("\nPending human approval detected.")
+
+                    for pending in pending_interrupts:
+                        payload = pending.value
+
+                        print("\n" + "=" * 60)
+                        print("HUMAN COMMIT APPROVAL REQUIRED")
+                        print("=" * 60)
+
+                        print("\nFiles:")
+                        for path in payload.get("files", []):
+                            print(f"  - {path}")
+
+                        print("\nProposed Git diff:")
+                        print(payload.get("diff", ""))
+
+                    answer = input(
+                        "\nApprove this commit? Type yes or no: "
+                    ).strip().lower()
+
+                    if answer == "yes":
+
+                        message = input("Commit message: ").strip()
+
+                        resume_value = {
+                            "approved": True,
+                            "message": message
+                        }
+
+                    else:
+                        resume_value = {"approved": False}
+
+                    result = await graph.ainvoke(
+                        Command(resume=resume_value),
+                        config=config
+                    )
+
+                else:
+
+                    print("\nNo pending approval found.")
+                    print("Continuing from the saved checkpoint...")
+
+                    result = await graph.ainvoke(
+                        None,
+                        config=config
+                    )
+
+            else:
+                raise ValueError("Invalid choice. Enter 1 or 2.")
+
+            while result.get("__interrupt__"):
+                for pending in result["__interrupt__"]:
+                    payload = pending.value
+
+                    print("\n" + "=" * 60)
+                    print("HUMAN COMMIT APPROVAL REQUIRED")
+                    print("=" * 60)
+
+                    print("\nFiles:")
+                    for path in payload.get("files", []):
+                        print(f"  - {path}")
+
+                    print("\nProposed Git diff:")
+                    print(payload.get("diff", ""))
+
+                answer = input(
+                    "\nApprove this commit? Type yes or no: "
+                ).strip().lower()
+
+                if answer == "yes":
+                    message = input("Commit message: ").strip()
+
+                    resume_value = {
+                        "approved": True,
+                        "message": message
+                    }
+                else:
+                    resume_value = {"approved": False}
+
+                result = await graph.ainvoke(
+                    Command(resume=resume_value),
+                    config=config
+                )
+
+            final_state = result
 
             print("\n" + "=" * 60)
-            print("HUMAN COMMIT APPROVAL REQUIRED")
+            print("✅ FINAL RESULT")
             print("=" * 60)
 
-            print("\nFiles:")
-            for path in payload.get("files", []):
-                print(f"  - {path}")
+            final_message = final_state["messages"][-1]
 
-            print("\nProposed Git diff:")
-            print(payload.get("diff", ""))
+            print(
+                final_message.content
+            )
+    finally:
+        await mcp.close()
 
-        answer = input(
-            "\nApprove this commit? Type yes or no: "
-        ).strip().lower()
-
-        if answer == "yes":
-            message = input("Commit message: ").strip()
-
-            resume_value = {
-                "approved": True,
-                "message": message
-            }
-        else:
-            resume_value = {"approved": False}
-
-        result = await graph.ainvoke(
-            Command(resume=resume_value),
-            config=config
+        print(
+            "\nMCP connection closed."
         )
-
-    final_state = result
-
-    print("\n" + "=" * 60)
-    print("✅ FINAL RESULT")
-    print("=" * 60)
-
-    final_message = final_state["messages"][-1]
-
-    print(
-        final_message.content
-    )
-
-    await mcp.close()
-
-    print(
-        "\nMCP connection closed."
-    )
 
 
 if __name__ == "__main__":

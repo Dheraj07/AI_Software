@@ -26,26 +26,61 @@ server = MCPServer(
 # HELPER
 # ============================================================
 
+
 def run_git_command(*args: str) -> str:
 
-    result = subprocess.run(
-        ["git", *args],
-        cwd=WORKSPACE,
-        capture_output=True,
-        text=True,
+    command = ["git", *args]
+
+    print(
+        f"Executing: {command}",
+        file=sys.stderr,
+        flush=True,
     )
 
-    output = ""
+    print(
+        f"Git workspace: {WORKSPACE}",
+        file=sys.stderr,
+        flush=True,
+    )
 
-    if result.stdout:
-        output += result.stdout
+    try:
+        result = subprocess.run(
+            command,
+            cwd=WORKSPACE,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
 
-    if result.stderr:
-        output += f"\nSTDERR:\n{result.stderr}"
+        output = result.stdout or ""
 
-    output += f"\nEXIT CODE: {result.returncode}"
+        if result.stderr:
+            output += f"\nSTDERR:\n{result.stderr}"
 
-    return output
+        output += f"\nEXIT CODE: {result.returncode}"
+
+        if result.returncode != 0:
+            print(
+                f"Git command failed: {output}",
+                file=sys.stderr,
+                flush=True,
+            )
+
+        return output
+
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(
+            f"Git command timed out: {command}"
+        )
+
+    except Exception as exc:
+        print(
+            f"Git execution exception: {type(exc).__name__}: {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
+        raise
+
 
 
 # ============================================================
