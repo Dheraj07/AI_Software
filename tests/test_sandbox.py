@@ -5,10 +5,11 @@ from mcp_server.sandbox import run_sandbox, sandbox_command
 
 class SandboxTests(TestCase):
     def test_command_restrictions(self):
-        command = sandbox_command(Path("/tmp/workspace"), "test:local", "test", ["python", "-c", "print(1)"])
+        workspace = Path("/tmp/workspace")
+        command = sandbox_command(workspace, "test:local", "test", ["python", "-c", "print(1)"])
         for flag in ("--network=none", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges", "--pull=never"):
             self.assertIn(flag, command)
-        self.assertIn("type=bind,source=/tmp/workspace,target=/workspace,readonly", command)
+        self.assertIn(f"type=bind,source={workspace.resolve()},target=/workspace,readonly", command)
 
     @mock.patch("mcp_server.sandbox.shutil.which", return_value=None)
     @mock.patch("mcp_server.sandbox.subprocess.Popen")
