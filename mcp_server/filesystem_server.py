@@ -1,7 +1,10 @@
 import asyncio
+import sys
+import os
+import tempfile
 from pathlib import Path
 
-from mcp.server.mcpserver import MCPServer
+from server_compat import MCPServer
 
 
 # ============================================================
@@ -23,26 +26,6 @@ server = MCPServer(
 # Security
 # ============================================================
 
-# def safe_path(relative_path: str) -> Path:
-#     """
-#     Resolve a path while ensuring that it remains
-#     inside the workspace directory.
-#     """
-
-#     workspace = WORKSPACE.resolve()
-#     target = (workspace / relative_path).resolve()
-
-#     # Prevent:
-#     # ../../something
-#     # /absolute/path
-#     # symlink escapes
-#     if target != workspace and workspace not in target.parents:
-#         raise ValueError(
-#             f"Access denied: {relative_path} "
-#             "is outside the workspace."
-#         )
-
-#     return target
 def safe_path(relative_path: str) -> Path:
     """
     Resolve a path inside the workspace.
@@ -67,6 +50,8 @@ def safe_path(relative_path: str) -> Path:
     elif relative_path.startswith("workspace/"):
         relative_path = relative_path[len("workspace/"):]
 
+    if ".git" in Path(relative_path).parts:
+        raise ValueError("Git metadata is not accessible")
     target = (workspace / relative_path).resolve()
 
     # Security boundary
@@ -115,6 +100,7 @@ async def read_file(file_path: str) -> str:
     path = safe_path(file_path)
     print(
         f"[DEBUG] Reading: {path}",
+        file=sys.stderr,
         flush=True
     )
 
@@ -149,10 +135,17 @@ async def write_file(
         exist_ok=True
     )
 
-    path.write_text(
-        content,
-        encoding="utf-8"
-    )
+    # Replace atomically instead of following a hard link on write.
+    mode = path.stat().st_mode & 0o777 if path.exists() else 0o644
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".agent-write-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
 
     return f"Successfully wrote: {file_path}"
 
