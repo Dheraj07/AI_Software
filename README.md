@@ -1,594 +1,157 @@
-# 🤖 Autonomous AI Software Engineering Agent
+# Autonomous AI Software Engineering Agent
 
-An **AI-powered software engineering agent** built with **Qwen, LangGraph, and Model Context Protocol (MCP)**.
+A local, tool-driven software engineering agent built with Qwen (Ollama), LangGraph, LangChain and Model Context Protocol (MCP). The agent plans a task, edits files in a dedicated workspace, runs isolated Python tests, reviews the changes and optionally creates a Git commit after explicit human approval.
 
-The agent can inspect a software repository, read and modify source code, execute Python programs, run tests, inspect Git changes, stage files, and create commits through dynamically discovered MCP tools.
+## Development status
 
-The project is designed to evolve toward an **autonomous software engineering workflow** capable of analyzing failures, correcting code, rerunning tests, and managing changes through Git.
+**Phase 4 — Reliability and human-in-the-loop control (implemented; integration verification pending).** This is a local development prototype, not a production-ready sandbox or an independent multi-agent team.
 
----
+| Phase | Status |
+| --- | --- |
+| 1. MCP foundation | Implemented |
+| 2. Git integration | Implemented |
+| 3. Planning, coding and self-correction | Implemented |
+| 4. Test/review gates, exact-content commit approval, checkpoints and isolated execution | Implemented; full Docker + Ollama end-to-end validation pending |
+| 5. Independent specialist agents and supervisor | Planned |
+| 6. GitHub issue-to-PR automation | Planned |
+| 7. API and dashboard | Planned |
 
-## 🚀 Overview
+## Architecture
 
-Traditional LLM coding assistants primarily generate code or provide suggestions.
-
-This project goes a step further by giving the LLM access to an actual development environment through **MCP servers**.
-
-The architecture separates:
-
-- **Reasoning** → Qwen
-- **Agent orchestration** → LangGraph
-- **Tool communication** → MCP
-- **File operations** → Filesystem MCP
-- **Code execution & testing** → Execution MCP
-- **Version control** → Git MCP
-
-The agent dynamically discovers available MCP tools and decides which tool to invoke based on the task.
-
----
-
-## 🏗️ Architecture
-
-```text
-                         ┌──────────────────┐
-                         │      User        │
-                         │     Task         │
-                         └────────┬─────────┘
-                                  │
-                                  ▼
-                         ┌──────────────────┐
-                         │      Qwen        │
-                         │   Reasoning LLM  │
-                         └────────┬─────────┘
-                                  │
-                                  ▼
-                         ┌──────────────────┐
-                         │    LangGraph     │
-                         │ Agent Workflow   │
-                         └────────┬─────────┘
-                                  │
-                                  ▼
-                         ┌──────────────────┐
-                         │    MCP Client    │
-                         │ Dynamic Tool Map │
-                         └────────┬─────────┘
-                                  │
-              ┌───────────────────┼───────────────────┐
-              │                   │                   │
-              ▼                   ▼                   ▼
-      ┌───────────────┐   ┌───────────────┐   ┌───────────────┐
-      │ Filesystem MCP│   │ Execution MCP │   │    Git MCP    │
-      ├───────────────┤   ├───────────────┤   ├───────────────┤
-      │ list_files    │   │ run_python    │   │ git_status    │
-      │ read_file     │   │ run_tests     │   │ git_diff      │
-      │ write_file    │   │               │   │ git_log       │
-      └───────────────┘   └───────────────┘   │ git_add       │
-                                               │ git_commit    │
-                                               └───────────────┘
+```mermaid
+flowchart TD
+    Task[User task] --> Planner
+    Planner --> Agent[Agent / execution step]
+    Agent --> Tools[MCP filesystem and sandbox tools]
+    Tools --> Agent
+    Agent --> Advance
+    Advance -->|More steps| Agent
+    Advance -->|All steps completed| Test
+    Test -->|Pass| Review
+    Test -->|Repair budget remains| Agent
+    Test -->|Budget exhausted or unavailable| Final
+    Review -->|Repair budget remains| Agent
+    Review -->|Budget exhausted| Final
+    Review -->|Pass| Scope[Snapshot validation]
+    Scope -->|Eligible commit requested| Approval[Human approval]
+    Scope -->|No commit or blocked| Final
+    Approval -->|Approve exact snapshot| Commit
+    Approval -->|Reject| Final
+    Commit --> Final[Final report]
 ```
 
----
+LangGraph state is checkpointed locally in SQLite. The planner, executor and reviewer are specialized workflow nodes using the same local model. Git mutation tools are not exposed to the model; the commit node uses a server-side snapshot guard.
 
-## ✨ Features
+## Setup
 
-### 📁 Filesystem Operations
-
-The Filesystem MCP server provides:
-
-- List files and directories
-- Read source files
-- Write and modify files
-
-Available tools:
-
-```text
-list_files
-read_file
-write_file
-```
-
----
-
-### 🐍 Code Execution
-
-The Execution MCP server allows the agent to interact with the Python development environment.
-
-Available tools:
-
-```text
-run_python
-run_tests
-```
-
-The agent can:
-
-1. Execute Python code
-2. Run the project's pytest suite
-3. Inspect test output
-4. Use test results as feedback for subsequent actions
-
----
-
-### 🔀 Git Integration
-
-The Git MCP server provides version-control capabilities directly to the agent.
-
-Available tools:
-
-```text
-git_status
-git_diff
-git_log
-git_add
-git_commit
-```
-
-This allows the agent to:
-
-- Inspect repository state
-- Review changes
-- Inspect recent commits
-- Stage selected files
-- Create commits
-
----
-
-## 🧠 Dynamic MCP Tool Discovery
-
-One of the important parts of the architecture is that the agent does not hard-code every tool into the LangGraph workflow.
-
-The MCP client connects to multiple MCP servers and dynamically discovers their tools.
-
-For example:
-
-```text
-Filesystem MCP
-    ↓
-list_files
-read_file
-write_file
-
-Execution MCP
-    ↓
-run_python
-run_tests
-
-Git MCP
-    ↓
-git_status
-git_diff
-git_log
-git_add
-git_commit
-```
-
-The MCP client builds a dynamic tool map:
-
-```text
-tool name
-    ↓
-MCP server
-    ↓
-MCP session
-    ↓
-actual tool
-```
-
-This allows additional MCP servers and tools to be added without fundamentally changing the agent architecture.
-
----
-
-## 🔄 Agent Workflow
-
-The current agent follows a tool-driven workflow:
-
-```text
-User Task
-   ↓
-Qwen analyzes task
-   ↓
-Select MCP tool
-   ↓
-MCP Client
-   ↓
-MCP Server
-   ↓
-Tool execution
-   ↓
-Result returned to Qwen
-   ↓
-Next action
-```
-
-For a coding task, the workflow can look like:
-
-```text
-Read source code
-      ↓
-Understand implementation
-      ↓
-Modify source code
-      ↓
-Run tests
-      ↓
-Inspect Git diff
-      ↓
-Review changes
-```
-
----
-
-## 🔁 Self-Correction Workflow
-
-The project is being extended toward an autonomous self-correction loop.
-
-The target workflow is:
-
-```text
-              ┌──────────────┐
-              │ Analyze Task │
-              └──────┬───────┘
-                     ↓
-              ┌──────────────┐
-              │ Modify Code  │
-              └──────┬───────┘
-                     ↓
-              ┌──────────────┐
-              │  Run Tests   │
-              └──────┬───────┘
-                     ↓
-              ┌──────────────┐
-              │ Tests Passed?│
-              └──────┬───────┘
-                  ┌──┴──┐
-                 YES    NO
-                  │      │
-                  ↓      ↓
-             Review    Analyze
-              Diff     Failure
-                │        │
-                ↓        ↓
-             Commit    Fix Code
-                         │
-                         └──────→ Run Tests
-```
-
-A retry limit can be used to prevent infinite correction loops.
-
----
-
-## 🛠️ Technology Stack
-
-| Technology | Purpose |
-|---|---|
-| Python | Core implementation |
-| Qwen | Reasoning / LLM |
-| Ollama | Local LLM execution |
-| LangGraph | Agent orchestration |
-| LangChain | Tool integration |
-| MCP | Tool communication protocol |
-| Pytest | Automated testing |
-| Git | Version control |
-
----
-
-## 📂 Project Structure
-
-```text
-ai-software-team/
-│
-├── agent/
-│   ├── agent_loop.py
-│   ├── coding_agent.py
-│   ├── langgraph_agent.py
-│   ├── llm.py
-│   ├── mcp_client.py
-│   ├── mcp_tools.py
-│   ├── test_execution_tool.py
-│   ├── test_git_tools.py
-│   └── ...
-│
-├── mcp_server/
-│   ├── filesystem_server.py
-│   ├── execution_server.py
-│   └── git_server.py
-│
-├── workspace/
-│   └── calculator/
-│       ├── __init__.py
-│       ├── utils.py
-│       └── tests/
-│           └── test_utils.py
-│
-├── requirements.txt
-└── README.md
-```
-
----
-
-## ⚙️ Setup
-
-### 1. Clone the repository
+Install Python 3.11, Git, [Ollama](https://ollama.com/) and Docker. Use a dedicated development machine or disposable VM.
 
 ```bash
-git clone <your-repository-url>
-cd ai-software-team
-```
-
-### 2. Create a virtual environment
-
-```bash
+git clone https://github.com/Dheraj07/AI_Software.git
+cd AI_Software
 python -m venv .venv
+source .venv/bin/activate   # Windows: .venv\Scripts\activate
+python -m pip install -r requirements.txt
+ollama pull qwen3:8b
+docker build -t ai-software-sandbox:local .
 ```
 
-Activate it:
+Start Ollama if it is not running. The sandbox image contains Python and pytest. For another project, build a trusted image with the required dependencies and set `AI_SOFTWARE_SANDBOX_IMAGE`.
 
-### macOS / Linux
+### Run a task
 
 ```bash
-source .venv/bin/activate
+python -m agent.langgraph_agent --task "Inspect the calculator tests and fix any implementation errors" --test-target calculator/tests
 ```
 
-### Windows
+Omit `--task` to enter a task interactively. The default test target is the full workspace. Paths are relative to `workspace/`. The agent cannot create files outside it via the filesystem tools.
+
+### Optional human-approved commit
 
 ```bash
-.venv\Scripts\activate
+python -m agent.langgraph_agent --task "Add tests for invalid discounts" --test-target calculator/tests --commit
 ```
 
-### 3. Install dependencies
+Commits require a clean initial Git tree, passing tests and review, a verified workspace snapshot, and explicit approval of the full proposed diff. Existing staged changes and unrelated changes block automatic commits. New workspace files are included in the proposed diff. A Git commit is local; the agent does not push to a remote.
+
+Git commits are constructed from the immutable approved tree and update the branch with a compare-and-swap against the previous HEAD. This deliberately bypasses Git commit hooks and does not sign commits. If staging fails or the working tree changes concurrently, inspect the Git index before retrying. Do not run concurrent tasks in the same checkout.
+
+### Resume a task
 
 ```bash
-pip install -r requirements.txt
+python -m agent.langgraph_agent --resume coding-task-<id>
 ```
 
-### 4. Verify Python
+The Task ID is printed on startup. Saved checkpoints include the proposed diff and human-approval state. Checkpoints from older graph versions are not guaranteed to be compatible; start a new task after upgrading.
+
+Configuration:
+- `AI_SOFTWARE_MODEL`: Ollama model (default `qwen3:8b`)
+- `OLLAMA_HOST`: endpoint (default `http://localhost:11434`)
+- `AI_SOFTWARE_SANDBOX_IMAGE`: trusted local Docker image (default `ai-software-sandbox:local`)
+
+## Tool capabilities
+
+| Server | Tools |
+| --- | --- |
+| Filesystem | list_files, read_file, write_file |
+| Execution | run_python, run_tests |
+| Git | git_status, git_diff, git_diff_cached, git_log, git_snapshot, git_commit_approved |
+
+Tool discovery is dynamic, while the executor explicitly allows only the filesystem and isolated Python tools. Test execution, review, Git validation and approval are deterministic graph stages. Failures and timeouts cannot be interpreted as test success based on printed text.
+
+## Security and limitations
+
+- Python execution and pytest require a locally built Docker image; no host execution fallback. The container mounts only the workspace read-only, has no network, drops capabilities and uses CPU/memory/PID limits and a timeout.
+- Generated code may still be malicious. Docker is defense in depth, not a guarantee of safe execution. Keep secrets out of the workspace; run in a disposable environment and never expose the Docker socket to the container.
+- Filesystem edits are still performed by the local agent. Review changes before trusting or deploying them.
+- The Git commit tool is intended for the trusted orchestrator only. Direct access to the MCP server is not an authentication boundary.
+- Scope eligibility checks workspace paths and Git snapshots, not semantic task relevance; the reviewer and human still need to inspect the diff.
+- Tests run in the current mounted workspace, including ignored files; avoid stale ignored/generated artifacts and ensure project dependencies are reproducible.
+- The calculator is an example project, not the only supported test target. The current execution adapter supports Python/pytest only.
+- The older demonstration scripts under `agent/` are not the supported production entry point.
+
+## Verification
+
+Run dependency-free regression tests (routing, commit gates and real temporary Git repositories):
 
 ```bash
-python --version
+python -m unittest discover -s tests -v
 ```
 
-The project has been developed and tested with Python 3.11.
-
----
-
-## 🧪 Running the Tests
-
-Run the calculator test suite:
+Run all configured pytest tests:
 
 ```bash
-cd workspace
-python -m pytest calculator/tests
+python -m pytest
 ```
 
-Expected result:
-
-```text
-collected 5 items
-
-calculator/tests/test_utils.py .....     [100%]
-
-5 passed
-```
-
----
-
-## 🔌 Testing MCP Servers
-
-The MCP servers can be tested independently before running the complete agent.
-
-### Filesystem MCP
-
-Verify that the filesystem tools are discovered:
-
-```text
-list_files
-read_file
-write_file
-```
-
-### Execution MCP
-
-Verify:
-
-```text
-run_python
-run_tests
-```
-
-### Git MCP
-
-Verify:
-
-```text
-git_status
-git_diff
-git_log
-git_add
-git_commit
-```
-
-The complete system should report:
-
-```text
-Discovered MCP tools:
-  - list_files
-  - read_file
-  - write_file
-  - run_python
-  - run_tests
-  - git_status
-  - git_diff
-  - git_log
-  - git_add
-  - git_commit
-```
-
----
-
-## ▶️ Running the Agent
-
-From the project root:
+Run the calculator suite in the sandbox:
 
 ```bash
-python agent/langgraph_agent.py
+docker run --rm --network=none --read-only --tmpfs /tmp \
+  --mount "type=bind,source=$(pwd)/workspace,target=/workspace,readonly" \
+  -e PYTHONDONTWRITEBYTECODE=1 -e PYTEST_ADDOPTS="-p no:cacheprovider" \
+  ai-software-sandbox:local python -m pytest -q calculator/tests
 ```
 
-A successful startup should look similar to:
+## Project structure
 
 ```text
-Connecting to MCP...
-
-Connecting to filesystem MCP server...
-Connecting to execution MCP server...
-Connecting to git MCP server...
-
-MCP connected.
-
-Discovered MCP tools:
-  - list_files
-  - read_file
-  - write_file
-  - run_python
-  - run_tests
-  - git_status
-  - git_diff
-  - git_log
-  - git_add
-  - git_commit
-
-LangGraph compiled.
-
-Starting LangGraph agent...
+agent/
+  langgraph_agent.py   # workflow, CLI and checkpointing
+  policy.py           # deterministic routing and result validation
+  mcp_client.py       # MCP discovery and LangChain tool adaptation
+mcp_server/
+  filesystem_server.py
+  execution_server.py
+  sandbox.py          # restricted Docker runner
+  git_server.py
+  git_safety.py       # Git snapshot and approval-bound commit
+tests/                # regression tests
+workspace/calculator/ # example project
+Dockerfile
+requirements.txt
 ```
 
----
+## Author
 
-## 🧩 Example Agent Task
-
-A typical task can be:
-
-```text
-Inspect the calculator project, identify the implementation
-problem, fix it, run the tests, and review the Git diff.
-Do not commit the changes.
-```
-
-The agent can then perform:
-
-```text
-read_file
-    ↓
-write_file
-    ↓
-run_tests
-    ↓
-git_diff
-```
-
-For a complete Git workflow:
-
-```text
-Inspect repository
-      ↓
-Read source
-      ↓
-Modify source
-      ↓
-Run tests
-      ↓
-Review diff
-      ↓
-git_add
-      ↓
-git_commit
-```
-
----
-
-## 🔐 Security Considerations
-
-The Execution MCP server can execute Python code and therefore should only be used in a controlled development environment.
-
-Recommended practices:
-
-- Run the agent inside a dedicated development workspace.
-- Avoid giving the agent access to sensitive directories.
-- Never expose private credentials through MCP tools.
-- Review Git changes before pushing to remote repositories.
-- Add confirmation mechanisms before destructive operations.
-- Restrict shell/system execution capabilities where appropriate.
-
----
-
-## 🎯 Project Goals
-
-The long-term objective is to build an AI software engineering system capable of performing a complete development cycle:
-
-```text
-Understand Requirement
-        ↓
-Explore Repository
-        ↓
-Plan Implementation
-        ↓
-Modify Code
-        ↓
-Run Tests
-        ↓
-Analyze Failures
-        ↓
-Self-Correct
-        ↓
-Review Git Diff
-        ↓
-Commit Changes
-```
-
-This transforms the system from a simple code-generation assistant into an **agentic software engineering workflow**.
-
----
-
-## 📌 Current Development Status
-
-```text
-Phase 1 — MCP Foundation              ✅
-Phase 2 — Git MCP Integration         ✅
-Phase 3 — Autonomous Agent            🚧
-          ├── Tool selection          ✅
-          ├── Code modification       ✅
-          ├── Test execution          ✅
-          ├── Git inspection          ✅
-          └── Self-correction         🚧
-```
-
----
-
-## 🔮 Future Improvements
-
-Planned improvements include:
-
-- Self-correcting test/fix loops
-- Better failure analysis
-- Explicit planning and execution nodes
-- Human approval before Git commits
-- Multi-agent software engineering workflows
-- Code review agent
-- Automated issue-to-PR workflow
-- More MCP servers and developer tools
-- Persistent agent memory
-- Improved task planning and state management
-
----
-
-## 👨‍💻 Author
-
-**Dheraj Majeti**
-
-Computer Science & Engineering  
-AI / ML / Generative AI / Agentic AI
-
----
-
-## ⭐ Project Concept
-
-> **Give an LLM the ability to reason about software, interact with its development environment through MCP, execute and validate its own changes, and progressively move toward autonomous software engineering.**
+Dheraj Majeti — Computer Science & Engineering, AI / ML / Generative AI / Agentic AI.

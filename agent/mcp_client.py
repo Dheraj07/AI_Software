@@ -1,77 +1,3 @@
-# import asyncio
-# from pathlib import Path
-
-# from mcp import ClientSession, StdioServerParameters
-# from mcp.client.stdio import stdio_client
-
-
-# class MCPClient:
-
-#     def __init__(self):
-
-#         project_root = Path(__file__).resolve().parent.parent
-
-#         self.server_path = (
-#             project_root
-#             / "mcp_server"
-#             / "filesystem_server.py"
-#         )
-
-#         self.session = None
-#         self._stdio_context = None
-#         self._session_context = None
-
-#     async def connect(self):
-
-#         server_params = StdioServerParameters(
-#             command="python",
-#             args=[str(self.server_path)],
-#         )
-
-#         self._stdio_context = stdio_client(server_params)
-
-#         read, write = await self._stdio_context.__aenter__()
-
-#         self._session_context = ClientSession(
-#             read,
-#             write
-#         )
-
-#         self.session = await self._session_context.__aenter__()
-
-#         await self.session.initialize()
-
-#         print("Connected to MCP server.")
-
-#     async def list_tools(self):
-
-#         response = await self.session.list_tools()
-
-#         return response.tools
-
-#     async def call_tool(self, name, arguments):
-
-#         return await self.session.call_tool(
-#             name,
-#             arguments
-#         )
-
-#     async def close(self):
-
-#         if self._session_context:
-#             await self._session_context.__aexit__(
-#                 None,
-#                 None,
-#                 None
-#             )
-
-#         if self._stdio_context:
-#             await self._stdio_context.__aexit__(
-#                 None,
-#                 None,
-#                 None
-#             )
-
 import asyncio
 
 from contextlib import AsyncExitStack
@@ -83,6 +9,8 @@ from pydantic import create_model
 from typing import Any
 from pathlib import Path
 import sys
+import os
+import json
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
@@ -100,6 +28,7 @@ class MCPClient:
         server_params = StdioServerParameters(
             command=sys.executable,
             args=[str(script_path)],
+            env={key: os.environ[key] for key in ("AI_SOFTWARE_SANDBOX_IMAGE", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG") if key in os.environ},
         )
 
         read, write = await self.exit_stack.enter_async_context(
@@ -153,6 +82,8 @@ class MCPClient:
 
             for tool in response.tools:
 
+                if tool.name in self.tool_map:
+                    raise ValueError(f"Duplicate MCP tool: {tool.name}")
                 self.tool_map[tool.name] = {
                     "server": server_name,
                     "tool": tool,
@@ -253,13 +184,14 @@ class MCPClient:
                     kwargs
                 )
 
-                if result.is_error:
+                if getattr(result, "is_error", getattr(result, "isError", False)):
                     return f"ERROR: {result.content}"
 
-                return str(
-                    result.structured_content
-                    or result.content
-                )
+                structured = getattr(result, "structured_content", getattr(result, "structuredContent", None))
+                if structured is not None:
+                    return json.dumps(structured, ensure_ascii=True)
+                texts = [part.text for part in result.content if hasattr(part, "text")]
+                return "\n".join(texts)
 
             return StructuredTool.from_function(
                 name=mcp_tool.name,
@@ -275,7 +207,7 @@ class MCPClient:
 
             mcp_tool = info["tool"]
 
-            schema = mcp_tool.input_schema
+            schema = getattr(mcp_tool, "input_schema", getattr(mcp_tool, "inputSchema", {}))
 
             properties = schema.get(
                 "properties",
@@ -306,6 +238,9 @@ class MCPClient:
 
                 elif field_info.get("type") == "boolean":
                     field_type = bool
+
+                elif field_info.get("type") == "array":
+                    field_type = list
 
                 default = (
                     ...
