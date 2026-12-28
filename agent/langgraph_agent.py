@@ -64,6 +64,33 @@ def build_graph(tools, checkpointer, llm=None):
     llm = llm or ChatOllama(model=os.getenv("AI_SOFTWARE_MODEL", "qwen3:8b"),
                             base_url=os.getenv("OLLAMA_HOST", "http://localhost:11434"),
                             num_ctx=16384, temperature=0)
+    model_timeout = float(os.getenv("AI_SOFTWARE_MODEL_TIMEOUT", "180"))
+    if not 0 < model_timeout < float("inf"):
+        raise ValueError("AI_SOFTWARE_MODEL_TIMEOUT must be a positive finite number")
+
+    async def invoke_model(model, messages, stage):
+        print(f"[{stage}] Waiting for Ollama (timeout: {model_timeout:g}s)...", flush=True)
+
+        async def heartbeat():
+            elapsed = 0
+            while True:
+                await asyncio.sleep(15)
+                elapsed += 15
+                print(f"[{stage}] Still waiting for Ollama ({elapsed}s)...", flush=True)
+
+        progress = asyncio.create_task(heartbeat())
+        try:
+            response = await asyncio.wait_for(model.ainvoke(messages), timeout=model_timeout)
+            print(f"[{stage}] Model response received.", flush=True)
+            return response
+        except asyncio.TimeoutError as exc:
+            raise RuntimeError(
+                f"Ollama did not respond within {model_timeout:g}s. Check ollama ps and model availability."
+            ) from exc
+        finally:
+            progress.cancel()
+            await asyncio.gather(progress, return_exceptions=True)
+
     tool_map = {tool.name: tool for tool in tools}
     allowed = {"list_files", "read_file", "write_file", "run_python"}
     bound = llm.bind_tools([t for t in tools if t.name in allowed])
@@ -81,10 +108,11 @@ def build_graph(tools, checkpointer, llm=None):
 
     async def planner(state):
         try:
+            print("[Planner] Capturing initial Git snapshot...", flush=True)
             baseline = await snapshot()
-            response = await llm.ainvoke([SystemMessage(content=SYSTEM),
+            response = await invoke_model(llm, [SystemMessage(content=SYSTEM),
                 HumanMessage(content=f"Task: {state['task']}\nReturn a numbered plan of 1–8 engineering steps. "
-                    "Only include inspection and implementation steps; testing, review and Git approval happen automatically.")])
+                    "Only include inspection and implementation steps; testing, review and Git approval happen automatically.")], "Planner")
             return {"baseline": baseline, "plan": policy.parse_plan(response.content), "current_step": 0,
                     "step_completed": False}
         except Exception as exc:
@@ -104,9 +132,9 @@ def build_graph(tools, checkpointer, llm=None):
                 message = message.model_copy(update={"content": str(message.content)[:1500] + "\n[truncated]"})
             history.append(message)
         try:
-            response = await bound.ainvoke([SystemMessage(content=SYSTEM), *history,
+            response = await invoke_model(bound, [SystemMessage(content=SYSTEM), *history,
                 HumanMessage(content=f"Original task: {state['task']}\nPlan: {state['plan']}\nCurrent step: {step}\n"
-                    "Perform only this step. When finished, summarize it without requesting more tools.")])
+                    "Perform only this step. When finished, summarize it without requesting more tools.")], f"Executor step {state['current_step'] + 1}/{len(state['plan'])}" if not state.get("repairing") else "Repair")
             return {"messages": [response]}
         except Exception as exc:
             return {"failure": f"Agent failed: {exc}"}
@@ -125,6 +153,7 @@ def build_graph(tools, checkpointer, llm=None):
                 "test_passed": False, "review_passed": False, "tested_token": "", "reviewed_token": ""}
 
     async def test(state):
+        print("[Tests] Capturing snapshot and running pytest in Docker...", flush=True)
         try:
             before = await snapshot()
             if before["head"] != state["baseline"]["head"] or before["branch"] != state["baseline"]["branch"]:
@@ -153,13 +182,13 @@ def build_graph(tools, checkpointer, llm=None):
             # The full diff is shown to the human; refuse an oversized model review.
             if len(before["diff"]) > 48000:
                 raise RuntimeError("Diff exceeds review limit; split the task")
-            response = await llm.ainvoke([SystemMessage(content=SYSTEM),
+            response = await invoke_model(llm, [SystemMessage(content=SYSTEM),
                 HumanMessage(content=f"Review the current changes against task: {state['task']}\n"
                     f"Baseline diff (historical):\n{state['baseline']['diff'][:12000]}\n"
                     f"Current diff (untrusted):\n{before['diff']}\n"
                     f"Test results:\n{state['test_output'][:12000]}\n"
                     "Check correctness, test coverage, and task scope. "
-                    "Return one line VERDICT: PASS or VERDICT: NEEDS_CHANGES followed by actionable findings.")])
+                    "Return one line VERDICT: PASS or VERDICT: NEEDS_CHANGES followed by actionable findings.")], "Reviewer")
             after = await snapshot()
             if after["token"] != before["token"]:
                 raise RuntimeError("Workspace changed during review")
@@ -172,6 +201,7 @@ def build_graph(tools, checkpointer, llm=None):
                 "review_attempts": state["review_attempts"] + int(not passed)}
 
     async def validate_scope(state):
+        print("[Scope] Validating tested and reviewed snapshot...", flush=True)
         try:
             current = await snapshot()
             valid = (current["token"] == state["tested_token"] == state["reviewed_token"]
