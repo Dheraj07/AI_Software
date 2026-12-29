@@ -99,9 +99,9 @@ async def run_python(code: str) -> str:
 # ============================================================
 
 @server.tool()
-async def run_tests() -> str:
+async def run_tests(target: str = ".") -> str:
     """
-    Run the calculator project's pytest test suite.
+    Discover and run pytest tests in the workspace or a relative target.
     """
 
     print(
@@ -111,15 +111,13 @@ async def run_tests() -> str:
     )
 
     try:
-
+        root = (WORKSPACE / "workspace").resolve()
+        path = (root / target).resolve()
+        if Path(target).is_absolute() or not path.is_relative_to(root) or not path.exists():
+            raise ValueError("Test target must exist inside the workspace")
         result = subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "pytest",
-                "calculator/tests",
-            ],
-            cwd=WORKSPACE / "workspace",
+            [sys.executable, "-m", "pytest", "--import-mode=importlib", str(path)],
+            cwd=root,
             capture_output=True,
             text=True,
             timeout=60,

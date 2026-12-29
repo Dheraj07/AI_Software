@@ -10,7 +10,19 @@ from langgraph.graph.message import add_messages
 from typing import Annotated, TypedDict
 from langchain_core.tools import StructuredTool
 from yaml import warnings
-from mcp_client import MCPClient
+try:
+    from .mcp_client import MCPClient
+    from .workflow_safety import (
+        normalize_tool_arguments, tool_failed, tests_passed, review_passed,
+        review_file_paths, tool_limit_reason, MAX_REVIEW_FILES, MAX_REVIEW_CHARS,
+    )
+except ImportError:  # Direct script execution remains supported.
+    from mcp_client import MCPClient
+    from workflow_safety import (
+        normalize_tool_arguments, tool_failed, tests_passed, review_passed,
+        review_file_paths, tool_limit_reason, MAX_REVIEW_FILES, MAX_REVIEW_CHARS,
+    )
+import json
 from langgraph.types import interrupt, Command
 from pathlib import Path
 from uuid import uuid4
@@ -46,6 +58,10 @@ class AgentState(TypedDict):
     review_passed: bool
     review_feedback: str
     review_attempts: int
+    review_paths: list[str]
+    tool_failure_rounds: int
+    tool_rounds: int
+    failure_reason: str
 
 # ============================================================
 # MCP + TOOLS
@@ -349,6 +365,8 @@ def should_continue(state: AgentState):
     if getattr(last_message, "tool_calls", None):
         return "tools"
 
+    if state.get("tool_failure_rounds", 0):
+        return "retry_tools"
     return "verify"
 def test_router(state: AgentState):
 
@@ -372,27 +390,16 @@ def test_router(state: AgentState):
 
 
 def verify_router(state: AgentState):
-
-    if state["ran_tests"]:
-
-        if state["test_passed"]:
-            return "success"
-
-        return "fix"
-
-    return "test"
-
+    # A repair must rerun tests, never advance the original plan.
+    if state.get("step_completed"):
+        return "test"
+    return "advance_step"
 
 
 def advance_router(state: AgentState):
+    # current_step may already point at the last *unexecuted* step.
+    return "test" if state.get("step_completed") else "agent"
 
-    plan = state.get("plan", [])
-    current_step = state.get("current_step", 0)
-
-    if current_step >= len(plan) - 1:
-        return "validate_scope"
-
-    return "agent"
 # async def test_node(state: AgentState):
 
 #     print("\n" + "=" * 60)
@@ -444,13 +451,11 @@ def advance_router(state: AgentState):
 #             "retry_count": retry_count
 #         }
 
-async def test_node(state: AgentState):
+async def test_node(state: AgentState, selected_tool=None):
 
     print("\n" + "=" * 60, flush=True)
     print("🧪 TEST NODE ENTERED", flush=True)
     print("=" * 60, flush=True)
-
-    selected_tool = tool_map.get("run_tests")
 
     print(
         f"🔎 run_tests tool = {selected_tool}",
@@ -463,12 +468,12 @@ async def test_node(state: AgentState):
 
         return {
             "messages": [
-                ToolMessage(
-                    content="ERROR: run_tests tool not found",
-                    tool_call_id="test_node"
-                )
+                HumanMessage(content="ERROR: run_tests tool not found")
             ],
             "test_passed": False,
+            "ran_tests": True,
+            "test_output": "ERROR: run_tests tool not found",
+            "review_passed": False,
             "retry_count": state["retry_count"] + 1
         }
 
@@ -478,19 +483,19 @@ async def test_node(state: AgentState):
 
         result = await asyncio.wait_for(
             selected_tool.ainvoke({}),
-            timeout=30
+            timeout=70
         )
 
     except asyncio.TimeoutError:
 
         print(
-            "⏰ run_tests TIMED OUT after 30 seconds",
+            "⏰ run_tests TIMED OUT after 70 seconds",
             flush=True
         )
 
         result = (
             "TEST STATUS: TIMEOUT\n"
-            "run_tests exceeded 30 seconds."
+            "run_tests exceeded 70 seconds."
         )
 
     except Exception as e:
@@ -508,9 +513,7 @@ async def test_node(state: AgentState):
     print("\nTest result:", flush=True)
     print(result, flush=True)
 
-    test_passed = (
-        "TEST STATUS: PASSED" in str(result).upper()
-    )
+    test_passed = tests_passed(result)
 
     retry_count = state.get("retry_count", 0)
 
@@ -539,6 +542,7 @@ async def test_node(state: AgentState):
             HumanMessage(content=result_message)
         ],
         "test_passed": test_passed,
+        "review_passed": False,
         "test_output": str(result),
         "ran_tests": True,
         "retry_count": retry_count,
@@ -549,12 +553,8 @@ async def test_node(state: AgentState):
 
 
 def after_tools(state: AgentState):
-
-    if state["ran_tests"]:
-        print("\n🧪 run_tests was executed → TEST NODE")
-        return "test"
-
-    print("\n🔄 More agent reasoning required → AGENT")
+    if state.get("failure_reason"):
+        return "final"
     return "agent"
 
 
@@ -691,10 +691,8 @@ For example:
 1. Inspect the repository and understand the relevant files.
 2. Analyze the source code and existing tests.
 3. Implement the required changes.
-4. Run the test suite.
-5. Analyze and fix any test failures.
-6. Review the Git diff and verify the changes.
-7. Check Git status and prepare the final report.
+4. Complete the implementation and any required test code.
+5. Inspect the resulting files and confirm all requested changes are present.
 
 Important:
 - Do NOT create a separate step for every file.
@@ -702,6 +700,9 @@ Important:
 - Do NOT create overly detailed substeps.
 - Multiple tool calls may be required to complete one plan step.
 - The executor will decide which tools to use.
+- The graph automatically runs tests, repairs failures, reviews changes
+  and prepares the report after all steps; do not plan separate execution
+  steps for those automated gates.
 - Do NOT perform any actions.
 - Do NOT call tools.
 
@@ -763,6 +764,12 @@ Return ONLY the numbered execution plan.
         )
 
 
+        if state.get("step_completed"):
+            current_plan_step = (
+                "Repair the latest test failure or concrete code-review finding; "
+                "inspect actual current files. Do not change tests to hide failures."
+            )
+
         plan_context = HumanMessage(
             content=f"""
 You are executing a software engineering task.
@@ -781,7 +788,8 @@ Rules:
 - Do not repeat successful tool calls without a clear reason.
 - Never create files or directories unless the task requires them.
 - Do not use list_files to investigate files already identified.
-- If the current step requires testing, call run_tests directly.
+- The graph runs the complete test suite and review automatically after implementation.
+- For a repair, use the latest test or review feedback, then stop so the graph retests.
 - If the current step requires Git review, do not modify source files.
 - Use filesystem paths relative to the workspace root.
 - After obtaining the necessary results, stop requesting tools
@@ -876,57 +884,59 @@ Rules:
         last_message = state["messages"][-1]
 
         results = []
-        ran_tests = False
-
+        paths = set(state.get("review_paths", []))
+        any_failure = False
         for call in last_message.tool_calls:
-
             tool_name = call["name"]
-            arguments = call["args"]
-
-            if tool_name == "run_tests":
-                ran_tests = True
-
-            print(f"\nExecuting: {tool_name}")
-            print(f"Arguments: {arguments}")
-
-            selected_tool = tool_map.get(tool_name)
-
-            if selected_tool is None:
-
-                result = (
-                    f"ERROR: Unknown tool: "
-                    f"{tool_name}"
+            try:
+                arguments = normalize_tool_arguments(tool_name, call["args"])
+                print(f"\nExecuting: {tool_name}\nArguments: {arguments}", flush=True)
+                selected_tool = tool_map.get(tool_name)
+                if tool_name not in agent_tool_names or selected_tool is None:
+                    raise ValueError(f"Tool not available to the agent: {tool_name}")
+                result = await asyncio.wait_for(
+                    selected_tool.ainvoke(arguments), timeout=40
                 )
+            except Exception as exc:
+                result = f"ERROR: {type(exc).__name__}: {exc}"
+            failed = tool_failed(tool_name, result)
+            any_failure |= failed
+            if not failed and tool_name in {"read_file", "write_file"}:
+                paths.add(arguments["file_path"])
+            print(f"\nResult:\n{result}", flush=True)
+            results.append(ToolMessage(content=str(result), tool_call_id=call["id"]))
 
-            else:
-
-                try:
-
-                    result = await selected_tool.ainvoke(
-                        arguments
-                    )
-
-                except Exception as e:
-
-                    result = (
-                        f"ERROR: "
-                        f"{type(e).__name__}: {e}"
-                    )
-
-            print("\nResult:")
-            print(result)
-
-            results.append(
-                ToolMessage(
-                    content=str(result),
-                    tool_call_id=call["id"],
-                )
-            )
-
+        failures = state.get("tool_failure_rounds", 0) + 1 if any_failure else 0
+        rounds = state.get("tool_rounds", 0) + 1
+        reason = tool_limit_reason(failures, rounds)
+        if reason:
+            print(reason, flush=True)
         return {
             "messages": results,
-            "ran_tests": ran_tests
+            "review_paths": sorted(paths),
+            "tool_failure_rounds": failures,
+            "tool_rounds": rounds,
+            "failure_reason": reason,
+            "ran_tests": False,
+            "test_passed": False,
+            "review_passed": False,
         }
+
+    async def unresolved_tool_node(state: AgentState):
+        failures = state.get("tool_failure_rounds", 0) + 1
+        reason = tool_limit_reason(failures, state.get("tool_rounds", 0))
+        return {
+            "tool_failure_rounds": failures,
+            "failure_reason": reason,
+            "messages": [HumanMessage(content=(
+                "The previous tool failure is unresolved. Correct its arguments "
+                "or use an appropriate available tool; do not advance."
+            ))],
+        }
+
+    async def dynamic_test_node(state: AgentState):
+        return await test_node(state, tool_map.get("run_tests"))
+
     async def review_node(state: AgentState):
 
         print("\n" + "=" * 60, flush=True)
@@ -937,7 +947,7 @@ Rules:
         git_diff_tool = tool_map.get("git_diff")
         git_diff_cached_tool = tool_map.get("git_diff_cached")
 
-        if not git_status_tool or not git_diff_tool:
+        if not git_status_tool or not git_diff_tool or not git_diff_cached_tool:
             feedback = (
                 "VERDICT: NEEDS_CHANGES\n"
                 "FINDINGS:\n"
@@ -1005,13 +1015,32 @@ Rules:
             }
 
         current_files = {}
+        deleted_files = []
         try:
-            for path in ("calculator/utils.py", "calculator/tests/test_utils.py"):
-                result = unwrap_git_result(
-                    await read_file_tool.ainvoke({"file_path": path})
+            if not all(git_command_succeeded(value) for value in (status, current_diff, cached_diff)):
+                raise RuntimeError("A Git evidence command failed")
+            inventory_tool = tool_map.get("git_review_files")
+            if inventory_tool is None:
+                raise RuntimeError("Git file discovery tool unavailable")
+            inventory = json.loads(unwrap_git_result(
+                await asyncio.wait_for(inventory_tool.ainvoke({}), timeout=40)
+            ))
+            paths, deleted_files = review_file_paths(inventory, state.get("review_paths", []))
+            if not paths and not deleted_files:
+                raise RuntimeError("No task-related current files discovered")
+            if len(paths) > MAX_REVIEW_FILES:
+                raise RuntimeError(f"Review exceeds {MAX_REVIEW_FILES} files; narrow the task")
+            size = 0
+            for path in paths:
+                raw = await asyncio.wait_for(
+                    read_file_tool.ainvoke({"file_path": path}), timeout=40
                 )
-                if not result or result.lstrip().startswith("ERROR:"):
-                    raise RuntimeError(f"Could not read current {path}")
+                if str(raw).lstrip().startswith("ERROR:"):
+                    raise RuntimeError(f"Could not read current {path}: {raw}")
+                result = unwrap_git_result(raw)
+                size += len(result)
+                if size > MAX_REVIEW_CHARS:
+                    raise RuntimeError("Review evidence exceeds size limit; narrow the task")
                 current_files[path] = result
         except Exception as exc:
             feedback = f"VERDICT: NEEDS_CHANGES\nFINDINGS:\n- Current source evidence unavailable: {exc}"
@@ -1034,9 +1063,10 @@ Rules:
             )
             for path, content in current_files.items()
         )
+        source_evidence += "\n\nDELETED FILES: " + ", ".join(deleted_files)
         def workspace_diff(diff):
             # Generated graph images, caches and the local task prompt are
-            # outside the calculator's workspace; scope validation reports them.
+            # outside the project's workspace; scope validation reports them.
             sections = []
             include = False
             for line in diff.splitlines():
@@ -1108,24 +1138,12 @@ that prevents verification. Otherwise return PASS.
 
         print("🧠 Asking Qwen to review the Git evidence...", flush=True)
 
-        response = await llm.ainvoke([
-            review_prompt
-        ])
-
-        import re
-
-        feedback = str(response.content).strip()
-
-        match = re.search(
-        r"(?im)^\s*(?:\*\*)?\s*VERDICT:\s*"
-        r"(PASS|NEEDS_CHANGES)\s*(?:\*\*)?\s*$",
-        feedback,
-    )
-
-        passed = (
-            match is not None
-            and match.group(1).upper() == "PASS"
-        )
+        try:
+            response = await llm.ainvoke([review_prompt])
+            feedback = str(response.content).strip()
+        except Exception as exc:
+            feedback = f"VERDICT: NEEDS_CHANGES\nFINDINGS:\n- Review model failed: {exc}"
+        passed = review_passed(feedback)
 
         attempts = state.get("review_attempts", 0)
 
@@ -1241,9 +1259,11 @@ that prevents verification. Otherwise return PASS.
         else:
             git_status = "Git status tool unavailable"
 
-        git_status = unwrap_git_result(
-            await git_status_tool.ainvoke({})
-        )
+        git_status = unwrap_git_result(git_status)
+        git_info = {
+            "branch": "Unknown", "modified_files": [], "untracked_files": [],
+            "staged_files": [], "unstaged_files": [], "working_tree_clean": False,
+        }
 
         if git_command_succeeded(git_status):
             git_info = parse_git_status(git_status)
@@ -1321,7 +1341,7 @@ that prevents verification. Otherwise return PASS.
         )
 
         # Determine the final status using tests AND scope validation.
-        if not ran_tests or not test_passed:
+        if not ran_tests or not test_passed or not review_passed or state.get("failure_reason"):
             task_status = "Needs attention"
         elif (
             not review_passed
@@ -1339,6 +1359,7 @@ that prevents verification. Otherwise return PASS.
     ## Final Software-Engineering Report
 
     1. **Task Status:** {task_status}
+    {state.get("failure_reason", "")}
 
     2. **Test Results:** {test_summary}
 
@@ -1372,7 +1393,7 @@ that prevents verification. Otherwise return PASS.
         "Yes" if git_info["working_tree_clean"] else "No"
     }
 
-    12. **Git Commit:** Not performed by the reporting node.
+    12. **Git Commit:** {state.get("commit_result", "Not requested")}
     """
 
         print(report, flush=True)
@@ -1806,6 +1827,8 @@ that prevents verification. Otherwise return PASS.
             return {
                 "commit_result": "Blocked: explicit approval missing."
             }
+        if not state.get("test_passed") or not state.get("review_passed") or state.get("failure_reason"):
+            return {"commit_result": "Blocked: test/review gates not satisfied."}
 
         add_tool = tool_map.get("git_add")
         cached_diff_tool = tool_map.get("git_diff_cached")
@@ -1876,7 +1899,8 @@ that prevents verification. Otherwise return PASS.
         if not state.get("commit_requested", False):
             return "final"
 
-        if not state.get("ran_tests") or not state.get("test_passed"):
+        if (not state.get("ran_tests") or not state.get("test_passed")
+                or not state.get("review_passed") or state.get("failure_reason")):
             return "final"
 
         if state.get("scope_warnings"):
@@ -1915,7 +1939,7 @@ that prevents verification. Otherwise return PASS.
     )
     graph.add_node(
         "test",
-        test_node
+        dynamic_test_node
     )
     graph.add_node(
         "verify", 
@@ -1935,6 +1959,7 @@ that prevents verification. Otherwise return PASS.
         advance_step_node
     )
 
+    graph.add_node("retry_tools", unresolved_tool_node)
     graph.add_node("validate_scope", validate_scope_node)
     graph.add_node("approval", approval_node)
     graph.add_node("commit", commit_node)
@@ -1954,6 +1979,7 @@ that prevents verification. Otherwise return PASS.
     {
         "tools": "tools",
         "verify": "verify",
+        "retry_tools": "retry_tools",
        
     }
 )
@@ -1962,7 +1988,7 @@ that prevents verification. Otherwise return PASS.
     advance_router,
     {
         "agent": "agent",
-        "validate_scope": "validate_scope",
+        "test": "test",
     }
 ) 
     # graph.add_edge("validate_scope", "final")  
@@ -1996,10 +2022,12 @@ that prevents verification. Otherwise return PASS.
     "tools",
     after_tools,
     {
-        "test": "test",
+        "final": "final",
         "agent": "agent",
     }
 )
+
+    graph.add_conditional_edges("retry_tools", after_tools, {"final": "final", "agent": "agent"})
 
     graph.add_conditional_edges(
         "test",
@@ -2007,7 +2035,7 @@ that prevents verification. Otherwise return PASS.
         {
             "success": "review",
             "fix": "agent",
-            "failed": END,
+            "failed": "final",
         }
     )
     graph.add_conditional_edges(
@@ -2015,8 +2043,7 @@ that prevents verification. Otherwise return PASS.
         verify_router,
         {
             "test": "test",
-            "fix": "agent",
-            "success": "review",
+            "advance_step": "advance_step",
         }
     )
 #     graph.add_conditional_edges(
@@ -2028,31 +2055,17 @@ that prevents verification. Otherwise return PASS.
 #     }
 # )
     def review_router(state: AgentState):
-
-        if state.get("review_passed", False):
-            print("✅ Code review passed.")
-            return "advance_step"
-
-        attempts = state.get("review_attempts", 0)
-        max_retries = state.get("max_retries", 3)
-
-        if attempts < max_retries:
-            print(
-                f"⚠️ Review found issues. "
-                f"Repair attempt {attempts}/{max_retries}."
-            )
+        if state.get("review_passed") and state.get("test_passed"):
+            return "validate_scope"
+        if state.get("review_attempts", 0) < state.get("max_retries", 3):
+            print("Review failed; repairing and retesting.", flush=True)
             return "repair"
-
-        print("🛑 Review retry limit reached.")
-        return "advance_step"
+        print("Review retry limit reached; stopping without approval.", flush=True)
+        return "final"
 
     graph.add_conditional_edges(
-        "review",
-        review_router,
-        {
-            "advance_step": "advance_step",
-            "repair": "agent",
-        }
+        "review", review_router,
+        {"validate_scope": "validate_scope", "repair": "agent", "final": "final"},
     )
     graph.add_edge("final", END)
     return graph.compile(checkpointer=checkpointer)
@@ -2092,12 +2105,7 @@ async def main():
     
             print("LangGraph compiled with SQLite checkpointing.")
             print(f"Checkpoint database: {checkpoint_db}")
-            png_data = graph.get_graph().draw_mermaid_png()
-
-            with open("langgraph_tree.png", "wb") as f:
-                f.write(png_data)
-
-            print("Graph saved as langgraph_tree.png")
+            # Graph rendering is optional; avoid network calls and tracked PNG changes.
 
             # --------------------------------------------------------
             # USER TASK
@@ -2141,14 +2149,8 @@ async def main():
 
         Execution:
         - run_python
-        - run_tests
-
-        Git:
-        - git_status
-        - git_diff
-        - git_log
-        - git_add
-        - git_commit
+        The orchestrator runs tests, Git checks, review and any approved commit.
+        Do not request these internal tools directly.
 
         Follow this workflow strictly.
 
@@ -2209,11 +2211,11 @@ async def main():
         PHASE 4 — TEST
         ============================================================
 
-        14. ALWAYS run run_tests before declaring the task complete.
+        14. The orchestrator runs run_tests after the implementation plan.
 
         15. Do NOT say that tests would pass.
 
-        16. Actually execute run_tests.
+        16. Wait for actual test output from the orchestrator.
 
         ============================================================
         PHASE 5 — FAILURE LOOP
@@ -2232,9 +2234,9 @@ async def main():
             - inspect the relevant source file if necessary
             - fix the problem using write_file
             - read the modified file again
-            - run run_tests again
+            - return control so the orchestrator runs tests again
 
-        19. Repeat the fix → read → test cycle until the tests pass.
+        19. Repair failures; the orchestrator retests within its retry limit.
 
         20. Never declare success while tests are failing.
 
@@ -2286,6 +2288,10 @@ async def main():
                 "review_passed": False,
                 "review_feedback": "",
                 "review_attempts": 0,
+                "review_paths": [],
+                "tool_failure_rounds": 0,
+                "tool_rounds": 0,
+                "failure_reason": "",
 
             }
 
@@ -2305,7 +2311,8 @@ async def main():
                 config = {
                     "configurable": {
                         "thread_id": thread_id
-                    }
+                    },
+                    "recursion_limit": 300
                 }
 
                 print(f"\nNew Task ID: {thread_id}")
@@ -2328,7 +2335,8 @@ async def main():
                 config = {
                     "configurable": {
                         "thread_id": thread_id
-                    }
+                    },
+                    "recursion_limit": 300
                 }
 
                 print(f"\nLoading checkpoint for: {thread_id}")

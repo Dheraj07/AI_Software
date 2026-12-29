@@ -1,4 +1,5 @@
 import asyncio
+import sys
 from pathlib import Path
 
 from mcp.server.mcpserver import MCPServer
@@ -115,6 +116,7 @@ async def read_file(file_path: str) -> str:
     path = safe_path(file_path)
     print(
         f"[DEBUG] Reading: {path}",
+        file=sys.stderr,
         flush=True
     )
 

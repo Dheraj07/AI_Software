@@ -592,3 +592,34 @@ AI / ML / Generative AI / Agentic AI
 ## ⭐ Project Concept
 
 > **Give an LLM the ability to reason about software, interact with its development environment through MCP, execute and validate its own changes, and progressively move toward autonomous software engineering.**
+
+## Project-independent workflow
+
+The maintained entry point is `python -m agent.langgraph_agent`.
+The graph executes all planned implementation steps before running pytest across
+`workspace/`, including newly created projects. Tests are rerun after review
+repairs. Review reads current changed files (including untracked files), files
+read/written during the task, and related project source/tests; deleted paths
+are reported separately. It fails closed if evidence cannot be collected.
+The review limit is 40 files and 100,000 source characters.
+
+Tool failures stop after three consecutive failed rounds (including unresolved
+failures); a task also has a 60-tool-round limit. JSON lists and objects passed
+to `write_file` are serialized before schema validation. The file server still
+accepts text only. Test and review failures cannot advance to commit approval.
+Existing SQLite checkpoints and explicit human approval remain in the workflow;
+start a fresh task after upgrading the graph routing.
+
+Regression verification:
+
+```bash
+python -m unittest discover -s tests -v
+cd workspace
+python -m pytest --import-mode=importlib .
+```
+
+The standard-library regression checks do not require a running Ollama server.
+The checkpointed graph integration test requires the pinned dependencies.
+The execution server still executes Python and pytest directly on the host:
+use only trusted projects. Legacy standalone agent/demo scripts are not the
+maintained LangGraph entry point.

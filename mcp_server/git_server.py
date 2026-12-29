@@ -1,6 +1,8 @@
 from pathlib import Path
 import subprocess
 import sys
+import json
+import os
 
 from mcp.server.mcpserver import MCPServer
 
@@ -103,7 +105,30 @@ async def git_status() -> str:
         "status",
         "--short",
         "--branch",
+        "--untracked-files=all",
     )
+
+
+@server.tool()
+async def git_review_files() -> str:
+    """List changed, deleted and tracked/untracked workspace files for review."""
+    def git_z(*args):
+        result = subprocess.run(
+            ["git", *args], cwd=WORKSPACE,
+            capture_output=True, check=True, timeout=30,
+        )
+        return [os.fsdecode(item) for item in result.stdout.split(b"\0") if item]
+
+    status = git_z("status", "--porcelain=v1", "-z", "--untracked-files=all",
+                   "--no-renames", "--", "workspace")
+    files = git_z("ls-files", "-z", "--cached", "--others",
+                  "--exclude-standard", "--", "workspace")
+    return json.dumps({
+        "changed": sorted({item[3:] for item in status}),
+        "deleted": sorted({item[3:] for item in status if "D" in item[:2]}
+                          - {item[3:] for item in status if item.startswith("??")}),
+        "files": sorted(set(files)),
+    })
 
 
 # ============================================================
