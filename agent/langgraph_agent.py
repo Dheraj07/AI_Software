@@ -2103,49 +2103,26 @@ async def main():
             # USER TASK
             # --------------------------------------------------------
 
-            task = """
-        Implement a new subtraction feature in the calculator project.
+            mode = input(
+                "\nChoose execution mode:\n"
+                "1. Start a new task\n"
+                "2. Resume an existing task\n"
+                "Enter 1 or 2: "
+            ).strip()
 
-Execute the following as four separate planned steps.
-Do not skip or combine steps.
+            if mode not in ("1", "2"):
+                print("Invalid choice. Enter 1 or 2.")
+                return
 
-STEP 1 — INSPECT
-1. Read calculator/utils.py completely.
-2. Read calculator/tests/test_utils.py completely.
-3. Confirm whether a subtract(a, b) function already exists.
-4. Identify where the new function and tests should be added.
+            # Only new tasks need an input prompt. Resumed tasks use
+            # the original task stored in their SQLite checkpoint.
+            task = ""
+            if mode == "1":
+                task = input("\nEnter your software engineering task: ").strip()
+                if not task:
+                    print("Task cannot be empty.")
+                    return
 
-STEP 2 — IMPLEMENT
-1. Add a new function subtract(a, b) to calculator/utils.py.
-2. It must return a - b.
-3. Preserve all existing functions and their behavior.
-4. Do not modify unrelated code.
-
-STEP 3 — ADD TESTS
-1. Add tests for positive subtraction.
-2. Add tests for negative results.
-3. Add tests for subtraction resulting in zero.
-4. Preserve all existing tests.
-
-STEP 4 — VERIFY
-1. Run the complete pytest test suite.
-2. Read the modified files again.
-3. Check the Git diff.
-4. Report exactly which files were changed.
-5. Do not commit anything.
-
-Finally, report the test results and current Git status.
-
-        """
-        #     task="""
-        # Inspect the calculator project and perform these three operations as separate planned steps:
-
-        # 1. Read the existing calculator source code and identify its current functionality.
-        # 2. Add a `divide(a, b)` function to the appropriate source file, handling division by zero safely.
-        # 3. Add tests for normal division and division by zero, then run the complete test suite.
-
-        # After completing the operations, review the Git diff and report the modified files. Do not commit anything.
-        # """
             initial_state = {
                 "messages": [
                     (
@@ -2321,13 +2298,6 @@ Finally, report the test results and current Git status.
         #     }
         # }
             
-            mode = input(
-                "\nChoose execution mode:\n"
-                "1. Start a new task\n"
-                "2. Resume an existing task\n"
-                "Enter 1 or 2: "
-            ).strip()
-
             if mode == "1":
 
                 thread_id = f"coding-task-{uuid4().hex[:12]}"
